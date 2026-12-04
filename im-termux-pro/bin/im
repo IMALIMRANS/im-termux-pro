@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# IM Termux Pro - command line tool:  im <command>
+IM_HOME="${IM_HOME:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}"
+export IM_HOME
+# shellcheck source=../lib/core.sh
+. "$IM_HOME/lib/core.sh"
+. "$IM_HOME/lib/sysinfo.sh"
+. "$IM_HOME/lib/banner.sh"
+. "$IM_HOME/lib/help.sh"
+. "$IM_HOME/lib/update.sh"
+im_boot
+
+usage() {
+  local c=$IM_C_ACCENT r=$IM_C_RST l=$IM_C_LABEL d=$IM_C_DIM
+  printf '\n %s%s%s %sv%s%s\n\n' "$IM_C_BOLD$c" "IM Termux Pro" "$r" "$d" "$IM_VERSION" "$r"
+  printf '  %sim help%s           the full manual  (also just:  help)\n' "$l" "$r"
+  printf '  %sim cmd%s            edit your own short commands (auto reload)\n' "$l" "$r"
+  printf '  %sim edit <file>%s    open the IM Edit editor (same as  ed / edit)\n' "$l" "$r"
+  printf '  %sim list%s           all commands: Termux / IM short / IM full\n' "$l" "$r"
+  printf '  %sim theme [name]%s   list or switch themes\n' "$l" "$r"
+  printf '  %sim nick <text>%s    nickname in the prompt   %sim name <text>%s  your name\n' "$l" "$r" "$l" "$r"
+  printf '  %sim banner <text>%s  banner text (1-16 characters)\n' "$l" "$r"
+  printf '  %sim config%s         list | get K | set K V | edit | reset\n' "$l" "$r"
+  printf '  %sim keys%s           better extra-keys row (ESC TAB CTRL ALT arrows)\n' "$l" "$r"
+  printf '  %sim backup%s         save settings to storage   %sim restore%s  load them back\n' "$l" "$r" "$l" "$r"
+  printf '  %sim info%s           device information\n' "$l" "$r"
+  printf '  %sim update%s         same as  up s   (also: up core | up pkg | up cfg | up check)\n' "$l" "$r"
+  printf '  %sim doctor%s         check everything   %sim doctor fix%s  install what is missing\n' "$l" "$r" "$l" "$r"
+  printf '  %sim reload%s         reload settings and commands\n' "$l" "$r"
+  printf '  %sim about%s          project and links\n' "$l" "$r"
+  printf '  %sim uninstall%s      remove IM Termux Pro\n\n' "$l" "$r"
+}
+
+cmd_cmd() {
+  mkdir -p "$IM_CONF_DIR"
+  [ -f "$IM_CMD_FILE" ] || : > "$IM_CMD_FILE"
+  im_edit "$IM_CMD_FILE"
+}
+
+cmd_config() {
+  case ${1:-list} in
+    list) im_cfg_load; sed -n '/^[A-Z]/p' "$IM_HOME/defaults/config.default" | while IFS='=' read -r k _; do
+            printf '  %s%-16s%s %s\n' "$IM_C_LABEL" "$k" "$IM_C_RST" "$(im_cfg_get "$k")"; done ;;
+    get) [ -n "$2" ] || { im_err "usage: im config get KEY"; return 1; }; im_cfg_get "$2"; echo ;;
+    set)
+      [ -n "$2" ] && [ $# -ge 3 ] || { im_err "usage: im config set KEY VALUE"; return 1; }
+      local k=$2; shift 2
+      case $k in *[!A-Z0-9_]*|CONFIG_VERSION) im_err "Invalid setting name."; return 1 ;; esac
+      grep -q "^$k=" "$IM_HOME/defaults/config.default" || { im_err "Unknown setting '$k'. See: im config"; return 1; }
+      im_cfg_set "$k" "$*" && im_ok "$k = $*" ;;
+    edit) mkdir -p "$IM_CONF_DIR"; [ -f "$IM_CONFIG_FILE" ] || : > "$IM_CONFIG_FILE"; im_edit "$IM_CONFIG_FILE" ;;
+    reset) im_confirm "Reset all settings to defaults?" n && { rm -f "$IM_CONFIG_FILE"; . "$IM_HOME/lib/migrate.sh"; im_migrate; im_ok "Settings reset"; } ;;
+    *) im_err "usage: im config [list|get K|set K V|edit|reset]"; return 1 ;;
+  esac
+}
+
+theme_swatch() { # name file
+  local c s=''
+  IM_T_GRAD=
+  im_kv_load "$2" IM_
+  for c in $IM_T_GRAD; do s="$s${IM_ESC}[48;5;${c}m  "; done
+  printf '%s%s' "$s" "$IM_C_RST"
+}
+
+cmd_theme() {
+  local f n cur=$IM_CFG_THEME
+  if [ -z "$1" ] || [ "$1" = list ]; then
+    printf '\n'
+    for f in "$IM_HOME"/themes/*.theme "$IM_CONF_DIR"/themes/*.theme; do
+      [ -f "$f" ] || continue
+      n=$(basename "$f" .theme)
+      IM_T_DESC=; theme_swatch "$n" "$f"
+      printf '  %s%-9s%s %s%s%s%s\n' "$IM_C_LABEL" "$n" "$IM_C_RST" "$IM_C_DIM" "$IM_T_DESC" "$IM_C_RST" "$([ "$n" = "$cur" ] && printf ' ← current')"
+    done
+    printf '\n  %sim theme <name>%s to switch. Your own themes go in %s\n\n' "$IM_C_LABEL" "$IM_C_RST" "$IM_CONF_DIR/themes/"
+    return 0
+  fi
+  im_theme_file "$1" || { im_err "No theme called '$1'.  Try: im theme"; return 1; }
+  im_cfg_set THEME "$1"; im_boot
+  IM_CFG_CLEAR_ON_START=off; im_si_static; im_si_dynamic; im_banner_show
+  im_ok "Theme set: $1"
+}
+
+cmd_name() {
+  [ -n "$1" ] || { im_err "usage: im name <your name>"; return 1; }
+  im_cfg_set NAME "$*" && im_ok "Your name: $*"
+}
+
+cmd_nick() {
+  [ -n "$1" ] || { im_err "usage: im nick <nickname>"; return 1; }
+  im_cfg_set NICK "$*" && im_ok "Nickname: $*"
+}
+
+cmd_keys() {
+  local f="$HOME/.termux/termux.properties"
+  mkdir -p "$HOME/.termux"
+  if [ "$1" = reset ]; then
+    if [ -f "$f.im-backup" ]; then mv -f "$f.im-backup" "$f"; im_ok "Previous extra keys restored"
+    else grep -v '^extra-keys' "$f" > "$f.tmp" 2>/dev/null; mv -f "$f.tmp" "$f"; im_ok "Extra keys reset to Termux default"; fi
+  else
+    [ -f "$f" ] && [ ! -f "$f.im-backup" ] && cp "$f" "$f.im-backup"
+    grep -v '^[[:space:]]*extra-keys' "$f" > "$f.tmp" 2>/dev/null
+    printf "extra-keys = [['ESC','TAB','CTRL','ALT','UP','DOWN','LEFT','RIGHT'],['/','-','~','|','HOME','END','PGUP','PGDN']]\n" >> "$f.tmp"
+    mv -f "$f.tmp" "$f"
+    im_ok "Extra keys row updated   (undo: im keys reset)"
+  fi
+  im_have termux-reload-settings && termux-reload-settings
+  return 0
+}
+
+backup_file() { if [ -d "$IM_SD" ] && [ -w "$IM_SD" ]; then printf '%s' "$IM_SD/im-termux-pro-backup.tgz"; else printf '%s' "$HOME/im-termux-pro-backup.tgz"; fi; }
+
+cmd_backup() {
+  local f; f=$(backup_file)
+  [ -d "$IM_CONF_DIR" ] || { im_err "Nothing to back up."; return 1; }
+  tar -czf "$f" -C "$IM_CONF_DIR" . && im_ok "Settings, commands, bookmarks and notes saved: $f"
+}
+
+cmd_restore() {
+  local f=${1:-$(backup_file)}
+  [ -f "$f" ] || { im_err "Backup not found: $f"; return 1; }
+  mkdir -p "$IM_CONF_DIR" && tar -xzf "$f" -C "$IM_CONF_DIR" && im_ok "Restored from $f"
+}
+
+cmd_banner() {
+  local t=$*
+  [ -n "$t" ] || { im_err "usage: im banner <text>   (1-16 characters)"; return 1; }
+  [ "${#t}" -le 16 ] || { im_err "Banner text must be 1-16 characters."; return 1; }
+  im_cfg_set BANNER "$t" && im_boot && im_banner_art || im_banner_plain
+}
+
+cmd_info() {
+  im_cols; im_si_refresh_static; im_si_static; im_si_dynamic; im_info_panel
+}
+
+cmd_doctor() {
+  local d p c ok=1 f miss= fix=0
+  [ "$1" = fix ] && fix=1
+  printf '\n'
+  for d in $IM_DEPS; do
+    p=${d%%:*}; c=${d#*:}
+    if im_have "$c"; then im_ok "$p"; else im_err "$p missing  ->  pkg install $p"; ok=0; miss="$miss $p"; fi
+  done
+  for f in "$HOME/.zshrc" "$HOME/.bashrc"; do
+    if grep -q '>>> IM Termux Pro >>>' "$f" 2>/dev/null; then im_ok "$(basename "$f") is set up"; else im_warn "$(basename "$f") has no IM Termux Pro block"; fi
+  done
+  [ -d "$IM_DATA_DIR/plugins/zsh-autosuggestions" ] && im_ok "zsh-autosuggestions" || im_warn "zsh-autosuggestions not installed (up pkg)"
+  [ -d "$IM_DATA_DIR/plugins/zsh-syntax-highlighting" ] && im_ok "zsh-syntax-highlighting" || im_warn "zsh-syntax-highlighting not installed (up pkg)"
+  [ -f "$HOME/.termux/font.ttf" ] && im_ok "Nerd Font installed (icons)" || im_warn "No custom font - ls icons may look broken"
+  { [ -d "$HOME/storage" ] || [ -r "$IM_SD" ]; } && im_ok "Storage access" || im_warn "No storage access - run: termux-setup-storage"
+  if [ "$fix" = 1 ]; then
+    # shellcheck disable=SC2086
+    [ -n "$miss" ] && im_have pkg && pkg install -y $miss
+    for p in zsh-users/zsh-autosuggestions zsh-users/zsh-syntax-highlighting; do
+      [ -d "$IM_DATA_DIR/plugins/${p#*/}" ] || git clone --depth 1 "https://github.com/$p.git" "$IM_DATA_DIR/plugins/${p#*/}"
+    done
+    ok=1
+  fi
+  [ "$ok" = 1 ] && im_ok "All good"
+  printf '\n'
+}
+
+cmd_about() {
+  local l=$IM_C_LABEL r=$IM_C_RST
+  printf '\n %s%s%s v%s - open source (MIT)\n\n' "$IM_C_BOLD$IM_C_ACCENT" "$IM_NAME" "$r" "$IM_VERSION"
+  printf '  %sDeveloper %s %s\n' "$l" "$r" "$IM_DEVELOPER"
+  printf '  %sWebsite   %s %s\n' "$l" "$r" "$IM_SITE"
+  printf '  %sProject   %s %s\n' "$l" "$r" "$IM_PROJECT_SITE"
+  printf '  %sGitHub    %s %s\n' "$l" "$r" "$IM_GITHUB_PROFILE"
+  printf '  %sRepository%s %s\n' "$l" "$r" "$IM_REPO_URL"
+  printf '  %sYouTube   %s %s\n\n' "$l" "$r" "$IM_YOUTUBE"
+}
+
+case ${1:-help} in
+  '') usage ;;
+  help|-h|--help) shift; im_help_main "$@" || { _im_canon "$1" && _im_help "$_IM_CANON" || { im_err "No help for '$1'."; exit 1; }; } ;;
+  cmd|commands) cmd_cmd ;;
+  edit) shift; im_edit "$@" ;;
+  list|ls) im_list_table ;;
+  config|cfg) shift; cmd_config "$@" ;;
+  theme|themes) shift; cmd_theme "$@" ;;
+  name) shift; cmd_name "$@" ;;
+  banner) shift; cmd_banner "$@" ;;
+  info) cmd_info ;;
+  update|up) shift; im_update "$@" ;;
+  doctor) shift; cmd_doctor "$@" ;;
+  nick) shift; cmd_nick "$@" ;;
+  keys) shift; cmd_keys "$@" ;;
+  backup) cmd_backup ;;
+  restore) shift; cmd_restore "$@" ;;
+  reload|refresh|setup) [ "$1" = refresh ] && im_si_refresh_static; exit 0 ;;
+  about) cmd_about ;;
+  version|-v|--version) printf '%s\n' "$IM_VERSION" ;;
+  uninstall) exec bash "$IM_HOME/uninstall.sh" ;;
+  *) im_err "Unknown command '$1'."; usage; exit 1 ;;
+esac
